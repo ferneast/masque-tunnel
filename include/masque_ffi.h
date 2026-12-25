@@ -50,6 +50,12 @@ typedef struct {
 // Starts the CONNECT-IP client. Fatal setup errors surface via
 // on_state(2, detail).
 //   proxy_url:  MASQUE proxy URL, e.g. "https://relay.example.com" (required)
+//   proxy_addresses: comma-separated IP literals of the proxy, for a host that
+//               resolved the name itself, e.g. "203.0.113.5,2001:db8::5"
+//               (NULL/empty = the client resolves it). The first attempt dials
+//               them without a DNS lookup; later attempts look the name up
+//               again and fall back to them. The TLS name and the request
+//               authority still come from proxy_url.
 //   auth_token: Bearer token for proxy authorization (NULL = none)
 //   extra_headers: operator-supplied headers for the CONNECT-IP request, one
 //               "Name: Value" per line (NULL/empty = none), for proxies that
@@ -74,6 +80,7 @@ typedef struct {
 //   tun_fd:     dup of the provider's utun fd; the client takes ownership
 // Returns an opaque handle, or NULL on invalid input.
 MasqueHandle *masque_client_ip_start(const char *proxy_url,
+                                     const char *proxy_addresses,
                                      const char *auth_token,
                                      const char *extra_headers,
                                      const char *sni,
@@ -104,6 +111,14 @@ void masque_client_ip_update_tun_fd(const MasqueHandle *handle, int32_t tun_fd);
 // (auto_reconnect false) it releases the held retry. No-op if not running.
 // handle must be live (not yet stopped).
 void masque_client_ip_reconnect(const MasqueHandle *handle);
+
+// Hands the client the proxy's addresses for its next attempt, in the format of
+// proxy_addresses above. For a host that resolves the name itself: call it right
+// before masque_client_ip_reconnect. The attempt dials them ahead of the
+// addresses it already knows; attempts after it look the name up again.
+// NULL/empty withdraws addresses not yet used.
+void masque_client_ip_set_proxy_addresses(const MasqueHandle *handle,
+                                          const char *proxy_addresses);
 
 // Moves the live tunnel onto a fresh UDP socket without tearing it down (QUIC
 // connection migration, RFC 9000 section 9): the connection, its CONNECT-IP

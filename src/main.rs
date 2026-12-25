@@ -252,6 +252,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         } => {
             ip_client::run(ip_client::IpClientConfig {
                 proxy_url,
+                proxy_addresses: Default::default(),
                 sni,
                 auth_token,
                 extra_headers: ip_client::parse_extra_headers(&headers.join("\n")),

@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::capsule::IpAddressRange;
-use crate::ip_client::{self, ClientEvents, IpClientConfig, TunFdSlot, TunnelStats};
+use crate::ip_client::{
+    self, ClientEvents, HostAddresses, IpClientConfig, TunFdSlot, TunnelStats,
+};
 
 /// Host callbacks. Function pointers and `ctx` must stay valid until
 /// `masque_client_ip_stop` returns.
@@ -173,6 +175,7 @@ pub struct MasqueHandle {
     reconnect: Arc<tokio::sync::Notify>,
     rebind: Arc<tokio::sync::Notify>,
     tun_fd: Arc<TunFdSlot>,
+    proxy_addresses: Arc<HostAddresses>,
 }
 
 unsafe fn cstr(p: *const c_char) -> Option<String> {
@@ -182,9 +185,33 @@ unsafe fn cstr(p: *const c_char) -> Option<String> {
     CStr::from_ptr(p).to_str().ok().map(str::to_owned)
 }
 
+/// The IP literals in a comma-separated list; anything else in it is skipped
+/// with a warning naming `what`.
+fn parse_ip_list(list: Option<String>, what: &str) -> Vec<IpAddr> {
+    list.map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| match t.parse::<IpAddr>() {
+                Ok(ip) => Some(ip),
+                Err(_) => {
+                    log::warn!("[client] ignoring invalid {what} address: {t}");
+                    None
+                }
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 /// Start the CONNECT-IP client against `proxy_url`, forwarding over `tun_fd`
-/// (a dup of the provider's utun fd). `auth_token`, `extra_headers`, `sni`,
-/// and `preferred_addresses` may be null; `mtu` 0 selects the default (1280).
+/// (a dup of the provider's utun fd). `proxy_addresses`, `auth_token`,
+/// `extra_headers`, `sni`, and `preferred_addresses` may be null; `mtu` 0
+/// selects the default (1280).
+/// `proxy_addresses` is a comma-separated list of the proxy's IP literals, for
+/// a host that resolved the name itself: the first attempt dials them without a
+/// DNS lookup, and later attempts look the name up again and fall back to them.
+/// The TLS name and the request authority still come from `proxy_url`.
 /// `extra_headers` carries operator-supplied request headers, one `Name: Value`
 /// per line, for proxies that gate access on something other than the Bearer
 /// token; the first entry of a name replaces the header the client would have
@@ -201,12 +228,14 @@ unsafe fn cstr(p: *const c_char) -> Option<String> {
 /// null on invalid input.
 ///
 /// # Safety
-/// `proxy_url` must be a valid NUL-terminated UTF-8 string; `auth_token`,
-/// `extra_headers`, `sni`, and `preferred_addresses` the same or null.
+/// `proxy_url` must be a valid NUL-terminated UTF-8 string; `proxy_addresses`,
+/// `auth_token`, `extra_headers`, `sni`, and `preferred_addresses` the same or
+/// null.
 /// `callbacks` pointers must remain valid until stop.
 #[no_mangle]
 pub unsafe extern "C" fn masque_client_ip_start(
     proxy_url: *const c_char,
+    proxy_addresses: *const c_char,
     auth_token: *const c_char,
     extra_headers: *const c_char,
     sni: *const c_char,
@@ -220,26 +249,16 @@ pub unsafe extern "C" fn masque_client_ip_start(
     let Some(proxy_url) = cstr(proxy_url) else {
         return std::ptr::null_mut();
     };
+    let proxy_addresses = Arc::new(HostAddresses::new(parse_ip_list(
+        cstr(proxy_addresses),
+        "proxy",
+    )));
     let auth_token = cstr(auth_token);
     let extra_headers = cstr(extra_headers)
         .map(|s| ip_client::parse_extra_headers(&s))
         .unwrap_or_default();
     let sni = cstr(sni);
-    let preferred_addresses: Vec<IpAddr> = cstr(preferred_addresses)
-        .map(|s| {
-            s.split(',')
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .filter_map(|t| match t.parse::<IpAddr>() {
-                    Ok(ip) => Some(ip),
-                    Err(_) => {
-                        log::warn!("[client] ignoring invalid preferred address: {t}");
-                        None
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let preferred_addresses = parse_ip_list(cstr(preferred_addresses), "preferred");
     let stats = Arc::new(TunnelStats::default());
     let reconnect = Arc::new(tokio::sync::Notify::new());
     let rebind = Arc::new(tokio::sync::Notify::new());
@@ -249,6 +268,7 @@ pub unsafe extern "C" fn masque_client_ip_start(
 
     let config = IpClientConfig {
         proxy_url,
+        proxy_addresses: proxy_addresses.clone(),
         sni,
         auth_token,
         extra_headers,
@@ -287,6 +307,9 @@ pub unsafe extern "C" fn masque_client_ip_start(
                 report_error(&callbacks, &e.to_string());
             }
         });
+        // A lookup still blocked in getaddrinfo cannot be interrupted; dropping
+        // the runtime would wait for it (~30s), and the host's stop with it.
+        rt.shutdown_background();
     });
 
     Box::into_raw(Box::new(MasqueHandle {
@@ -296,7 +319,30 @@ pub unsafe extern "C" fn masque_client_ip_start(
         reconnect,
         rebind,
         tun_fd: tun_fd_slot,
+        proxy_addresses,
     }))
+}
+
+/// Hand the client the proxy's addresses for its next attempt, as
+/// `proxy_addresses` does for the first one at start: a host that resolves the
+/// name itself calls this right before `masque_client_ip_reconnect`. The
+/// attempt dials them ahead of the addresses it already knows; attempts after
+/// it look the name up again. Null or empty withdraws addresses not yet used.
+///
+/// # Safety
+/// `handle` must be a live pointer returned by `masque_client_ip_start` (not
+/// yet stopped); `proxy_addresses` a valid NUL-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn masque_client_ip_set_proxy_addresses(
+    handle: *const MasqueHandle,
+    proxy_addresses: *const c_char,
+) {
+    if handle.is_null() {
+        return;
+    }
+    (*handle)
+        .proxy_addresses
+        .set(parse_ip_list(cstr(proxy_addresses), "proxy"));
 }
 
 /// Hand the client a replacement TUN fd (a dup of the provider's current utun

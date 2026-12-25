@@ -21,9 +21,34 @@ use tun_rs::AsyncDevice;
 use crate::capsule::*;
 use crate::common::*;
 
+/// Proxy addresses a host resolved, for the next attempt to dial instead of
+/// looking the name up; an attempt that finds none here does its own lookup.
+/// For a host whose own resolver works where `getaddrinfo` does not (an Apple
+/// tunnel provider with `includeAllNetworks`). The host may replace them at any
+/// time, typically right before it asks for a reconnect.
+#[derive(Default)]
+pub struct HostAddresses(std::sync::Mutex<Vec<IpAddr>>);
+
+impl HostAddresses {
+    pub fn new(addrs: Vec<IpAddr>) -> Self {
+        Self(std::sync::Mutex::new(addrs))
+    }
+
+    pub fn set(&self, addrs: Vec<IpAddr>) {
+        *self.0.lock().unwrap() = addrs;
+    }
+
+    fn take(&self) -> Vec<IpAddr> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
 /// CONNECT-IP client configuration parsed from CLI arguments.
 pub struct IpClientConfig {
     pub proxy_url: String,
+    /// Proxy addresses the host resolved itself (see `HostAddresses`). Left
+    /// empty, every attempt looks the name up here.
+    pub proxy_addresses: std::sync::Arc<HostAddresses>,
     pub sni: Option<String>,
     pub auth_token: Option<String>,
     /// Extra HTTP headers to put on the CONNECT-IP request, in operator order.
@@ -409,9 +434,28 @@ fn build_client_config(
 /// resolver is blackholed behind the dead TUN) would stall every reconnect.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Resolve the proxy's candidate addresses. On the first connection this is a
-/// plain DNS lookup and failure fails the attempt. On reconnects (`cached`
-/// holds the addresses the previous tunnel resolved) the lookup is bounded by
+/// The addresses one attempt races: those the host handed over since the last
+/// attempt, with the `cached` ones behind them, or else a DNS lookup's. Handed
+/// addresses serve one attempt; from then on they are part of `cached`.
+async fn next_candidates(
+    host_resolved: &HostAddresses,
+    proxy_host: &str,
+    proxy_port: u16,
+    cached: &mut Vec<SocketAddr>,
+) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+    let handed = host_resolved.take();
+    if handed.is_empty() {
+        return resolve_candidates(proxy_host, proxy_port, cached).await;
+    }
+    log::info!("[client] dialing {} address(es) the host resolved", handed.len());
+    let handed = handed.into_iter().map(|ip| SocketAddr::new(ip, proxy_port)).collect();
+    *cached = merge_candidates(handed, cached);
+    Ok(cached.clone())
+}
+
+/// Resolve the proxy's candidate addresses. With nothing `cached` this is a
+/// plain DNS lookup and failure fails the attempt. Otherwise (`cached` holds
+/// the addresses an earlier attempt had) the lookup is bounded by
 /// `RESOLVE_TIMEOUT`, and a timeout, error, or empty answer falls back to the
 /// cached set — so a blackholed or flapping resolver can never strand a
 /// reconnect. A fresh answer keeps its own order and the cached addresses trail
@@ -688,7 +732,10 @@ async fn run_tunnel(
     established: &mut bool,
     cached: &mut Vec<SocketAddr>,
 ) -> Result<TunnelExit, Box<dyn std::error::Error + Send + Sync>> {
-    let addrs = resolve_candidates(proxy_host, proxy_port, cached).await?;
+    let addrs = tokio::select! {
+        r = next_candidates(&config.proxy_addresses, proxy_host, proxy_port, cached) => r?,
+        _ = wait_shutdown(config.shutdown.as_ref()) => return Ok(TunnelExit::Shutdown),
+    };
 
     // Escort every candidate past any split default still installed from the
     // previous session: an unpinned handshake packet would be routed into the
@@ -1318,6 +1365,44 @@ mod tests {
         assert_eq!(merge_candidates(Vec::new(), &cached), cached.to_vec());
     }
 
+    #[tokio::test]
+    async fn host_resolved_addresses_serve_one_attempt_without_a_lookup() {
+        // RFC 6761 reserves .invalid: a lookup of it can only fail.
+        let host = "proxy.invalid";
+        let handed = HostAddresses::new(vec![
+            "2001:db8::1".parse().unwrap(),
+            "10.0.0.9".parse().unwrap(),
+        ]);
+        let expected = vec![sa("[2001:db8::1]:8443"), sa("10.0.0.9:8443")];
+        let mut cached = Vec::new();
+
+        let first = next_candidates(&handed, host, 8443, &mut cached).await.unwrap();
+        assert_eq!(first, expected);
+        assert!(handed.take().is_empty());
+        // The next attempt asks again, and only falls back to them.
+        let second = next_candidates(&handed, host, 8443, &mut cached).await.unwrap();
+        assert_eq!(second, expected);
+    }
+
+    #[tokio::test]
+    async fn addresses_handed_over_for_a_reconnect_lead_the_cached_ones() {
+        let handed = HostAddresses::default();
+        let mut cached = vec![sa("203.0.113.9:443")];
+        handed.set(vec!["198.51.100.7".parse().unwrap()]);
+        let next = next_candidates(&handed, "proxy.invalid", 443, &mut cached).await.unwrap();
+        assert_eq!(next, vec![sa("198.51.100.7:443"), sa("203.0.113.9:443")]);
+    }
+
+    #[tokio::test]
+    async fn without_host_resolved_addresses_an_attempt_follows_dns() {
+        let handed = HostAddresses::default();
+        let mut cached = vec![sa("203.0.113.9:443")];
+        let next = next_candidates(&handed, "localhost", 443, &mut cached).await.unwrap();
+        assert!(next[0].ip().is_loopback(), "{next:?}");
+        assert_eq!(next.last(), Some(&sa("203.0.113.9:443")));
+        assert!(next_candidates(&handed, "proxy.invalid", 443, &mut Vec::new()).await.is_err());
+    }
+
     #[test]
     fn promote_winner_moves_the_winner_to_the_front() {
         let addrs = vec![sa("10.0.0.1:443"), sa("[2001:db8::1]:443"), sa("10.0.0.2:443")];
@@ -1500,6 +1585,7 @@ mod tests {
     fn bare_config() -> IpClientConfig {
         IpClientConfig {
             proxy_url: "https://proxy.example.com:443".into(),
+            proxy_addresses: Default::default(),
             sni: None,
             auth_token: None,
             extra_headers: Vec::new(),
